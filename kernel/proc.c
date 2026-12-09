@@ -7,6 +7,21 @@
 #include "defs.h"
 #include "pinfo.h"
 
+#ifdef SCHEDULER_MLFQ
+#define RR_QUANTUM 5
+#define AGING_TICKS 100
+
+static uint32 lcg_seed = 123456789;
+static int rr_last_idx = 0;
+
+static int
+rand100(void)
+{
+  lcg_seed = lcg_seed * 1664525U + 1013904223U;
+  return (lcg_seed >> 16) % 100;
+}
+#endif
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -147,6 +162,15 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  #ifdef SCHEDULER_MLFQ
+  p->queue = 3;
+  p->enter_time = ticks;
+  p->wait_ticks = 0;
+  p->burst_time = 2;
+  p->confidence = 50;
+  p->quantum_ticks = 0;
+#endif
+
   return p;
 }
 
@@ -227,6 +251,10 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+
+  #ifdef SCHEDULER_MLFQ
+  p->queue = 1;
+#endif
 
   release(&p->lock);
 }
@@ -433,40 +461,135 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
-  for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
+  for(;;){
+    // Avoid deadlock by ensuring that devices can interrupt.
     intr_on();
-    intr_off();
 
-    int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
+#ifdef SCHEDULER_MLFQ
+    struct proc *chosen = 0;
+
+    // ۱. بررسی صف اول: Round Robin (با حفظ اندیس آخرین فرآیند اجراشده)
+    for(int i = 0; i < NPROC; i++) {
+      int idx = (rr_last_idx + i) % NPROC;
+      p = &proc[idx];
       acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
+      if(p->state == RUNNABLE && p->queue == 1) {
+        chosen = p;
+        rr_last_idx = (idx + 1) % NPROC;
+        break;
+      }
+      release(&p->lock);
+    }
+
+    // ۲. بررسی صف دوم: تقریبی SJF با احتمال Confidence
+    if(chosen == 0) {
+      struct proc *q2_procs[NPROC];
+      int q2_count = 0;
+
+      for(p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if(p->state == RUNNABLE && p->queue == 2) {
+          q2_procs[q2_count++] = p;
+        }
+        release(&p->lock);
+      }
+
+      if(q2_count > 0) {
+        // مرتب‌سازی صعودی بر اساس burst_time (Insertion Sort)
+        for(int i = 1; i < q2_count; i++) {
+          struct proc *key = q2_procs[i];
+          int j = i - 1;
+          while(j >= 0 && q2_procs[j]->burst_time > key->burst_time) {
+            q2_procs[j + 1] = q2_procs[j];
+            j--;
+          }
+          q2_procs[j + 1] = key;
+        }
+
+        for(int i = 0; i < q2_count; i++) {
+          struct proc *cand = q2_procs[i];
+          acquire(&cand->lock);
+          // دوباره چک می‌کنیم در محیط چند هسته‌ای هنوز RUNNABLE و در صف ۲ باشد
+          if(cand->state == RUNNABLE && cand->queue == 2) {
+            int r = rand100();
+            if(r <= cand->confidence || i == q2_count - 1) {
+              chosen = cand;
+              break; // قفل chosen نگه داشته می‌شود
+            }
+          }
+          release(&cand->lock);
+        }
+
+        // اگر به دلیل تغییر وضعیت هم‌زمان در چند هسته هنوز chosen انتخاب نشده بود، یکی را انتخاب کن
+        if(chosen == 0) {
+          for(int i = 0; i < q2_count; i++) {
+            acquire(&q2_procs[i]->lock);
+            if(q2_procs[i]->state == RUNNABLE && q2_procs[i]->queue == 2) {
+              chosen = q2_procs[i];
+              break;
+            }
+            release(&q2_procs[i]->lock);
+          }
+        }
+      }
+    }
+
+    // ۳. بررسی صف سوم: FCFS بر اساس کمترین enter_time
+    if(chosen == 0) {
+      struct proc *earliest = 0;
+      uint min_enter = 0xffffffff;
+
+      for(p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if(p->state == RUNNABLE && p->queue == 3) {
+          if(earliest == 0 || p->enter_time < min_enter) {
+            if(earliest != 0)
+              release(&earliest->lock);
+            earliest = p;
+            min_enter = p->enter_time;
+            continue; // قفل earliest را نگه می‌داریم
+          }
+        }
+        release(&p->lock);
+      }
+      chosen = earliest;
+    }
+
+    if(chosen != 0) {
+      chosen->state = RUNNING;
+      chosen->wait_ticks = 0;
+      chosen->quantum_ticks = 0;
+      c->proc = chosen;
+      swtch(&c->context, &chosen->context);
+
+      // فرآیند پردازنده را رها کرده یا متوقف شده است
+      c->proc = 0;
+      chosen->wait_ticks = 0;
+      if(chosen->state == RUNNABLE && chosen->queue == 3) {
+        // اگر فرآیند در صف ۳ بوده و تمام نشده، زمان ورود جدیدش به صف ثبت می‌شود
+        chosen->enter_time = ticks;
+      }
+      release(&chosen->lock);
+    }
+
+#else
+    // زمان‌بند پیش‌فرض xv6 (Round Robin)
+    int found = 0;
+    for(p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if(p->state == RUNNABLE) {
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
-
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
       }
       release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+    if(found == 0) {
       asm volatile("wfi");
     }
+#endif
   }
 }
 
@@ -717,6 +840,12 @@ getprocs(uint64 addr, int max)
   for(p = proc; p < &proc[NPROC] && count < max; p++) {
     acquire(&p->lock);
     if(p->state != UNUSED) {
+      #ifdef SCHEDULER_MLFQ
+      kprocs[count].queue = p->queue;
+      kprocs[count].wait_ticks = p->wait_ticks;
+      kprocs[count].burst_time = p->burst_time;
+      kprocs[count].confidence = p->confidence;
+#endif
       kprocs[count].pid = p->pid;
       kprocs[count].ppid = (p->parent) ? p->parent->pid : 0;
       kprocs[count].state = p->state;
@@ -736,3 +865,24 @@ getprocs(uint64 addr, int max)
 
   return count;
 }
+#ifdef SCHEDULER_MLFQ
+void
+mlfq_tick(void)
+{
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++) {
+    if(p->state == RUNNABLE && (p->queue == 2 || p->queue == 3)) {
+      acquire(&p->lock);
+      if(p->state == RUNNABLE && (p->queue == 2 || p->queue == 3)) {
+        p->wait_ticks++;
+        if(p->wait_ticks >= AGING_TICKS) {
+          p->queue--;
+          p->wait_ticks = 0;
+          p->enter_time = ticks;
+        }
+      }
+      release(&p->lock);
+    }
+  }
+}
+#endif

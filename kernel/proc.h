@@ -101,4 +101,16 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  #ifdef SCHEDULER_MLFQ
+  int queue;             // شماره صف: 1 (RR), 2 (SJF), 3 (FCFS)
+  uint enter_time;       // آخرین تیک ورود به صف فعلی (برای FCFS)
+  int wait_ticks;        // مدت انتظار در حالت RUNNABLE (برای Aging)
+  int burst_time;        // زمان تخمینی اجرا (پیش‌فرض 2)
+  int confidence;        // سطح اطمینان 0 تا 100 (پیش‌فرض 50)
+  int quantum_ticks;     // تعداد تیک‌های مصرف‌شده در کوانتوم فعلی صف 1
+#endif
 };
+#ifdef SCHEDULER_MLFQ
+#define RR_QUANTUM 5
+#define AGING_TICKS 100
+#endif

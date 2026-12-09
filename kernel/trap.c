@@ -82,8 +82,30 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  // give up the CPU if this is a timer interrupt.
+  if(which_dev == 2) {
+#ifdef SCHEDULER_MLFQ
+    acquire(&p->lock);
+    int q = p->queue;
+    if(q == 1) {
+      p->quantum_ticks++;
+      if(p->quantum_ticks >= RR_QUANTUM) {
+        release(&p->lock);
+        yield();
+      } else {
+        release(&p->lock);
+      }
+    } else if(q == 2) {
+      release(&p->lock);
+      yield();
+    } else {
+      // صف 3 (FCFS) با وقفه ساعت yield نمی‌کند
+      release(&p->lock);
+    }
+#else
     yield();
+#endif
+  }
 
   prepare_return();
 
@@ -154,9 +176,31 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  // give up the CPU if this is a timer interrupt.
+// give up the CPU if this is a timer interrupt.
+  if(which_dev == 2 && myproc() != 0 && myproc()->state == RUNNING) {
+#ifdef SCHEDULER_MLFQ
+    struct proc *p = myproc();
+    acquire(&p->lock);
+    int q = p->queue;
+    if(q == 1) {
+      p->quantum_ticks++;
+      if(p->quantum_ticks >= RR_QUANTUM) {
+        release(&p->lock);
+        yield();
+      } else {
+        release(&p->lock);
+      }
+    } else if(q == 2) {
+      release(&p->lock);
+      yield();
+    } else {
+      release(&p->lock);
+    }
+#else
     yield();
-
+#endif
+  }
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
   w_sepc(sepc);
@@ -166,11 +210,14 @@ kerneltrap()
 void
 clockintr()
 {
-  if (cpuid() == 0) {
+  if(cpuid() == 0){
     acquire(&tickslock);
     ticks++;
     wakeup(&ticks);
     release(&tickslock);
+#ifdef SCHEDULER_MLFQ
+    mlfq_tick();
+#endif
   }
 
   // ask for the next timer interrupt. this also clears
